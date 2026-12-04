@@ -32,6 +32,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from itertools import pairwise
+from typing import Any
 
 import numpy as np
 
@@ -89,21 +90,109 @@ def _stem(token: str) -> str:
     return token
 
 
-def _terms(text: str) -> list[str]:
-    """Content terms of ``text``: lowercased, split, stopword-free, stemmed.
+def _content_stem(word: str) -> str | None:
+    """The stem of a lowercased ``word``, or None for a word that carries no signal."""
+    if word in STOPWORDS or len(word) < 2 or word.isdigit():
+        return None
+    return _stem(word)
 
-    ``VectorIndex`` and ``retrieve_items`` are split into their parts as well
-    as kept whole, so a natural-language query can meet a code identifier.
+
+def _word_stems(text: str) -> list[tuple[str, str]]:
+    """Content words of ``text`` in order, each paired with its stem.
+
+    Words are lowercased and stopword-free. ``VectorIndex`` and
+    ``retrieve_items`` are split into their parts as well as kept whole
+    (``vector_index``, ``vector``, ``index``), so a natural-language query can
+    meet a code identifier.
     """
     spaced = _CAMEL_RE.sub(r"\1_\2", text)
-    terms: list[str] = []
+    pairs: list[tuple[str, str]] = []
     for tok in _TOKEN_RE.findall(spaced.lower()):
         parts = [p for p in tok.split("_") if p] if "_" in tok else []
         for word in [tok, *parts]:
-            if word in STOPWORDS or len(word) < 2 or word.isdigit():
-                continue
-            terms.append(_stem(word))
-    return terms
+            stem = _content_stem(word)
+            if stem is not None:
+                pairs.append((word, stem))
+    return pairs
+
+
+def _terms(text: str) -> list[str]:
+    """Content terms of ``text``: lowercased, split, stopword-free, stemmed."""
+    return [stem for _, stem in _word_stems(text)]
+
+
+def _query_stems(question: str) -> list[str]:
+    """The distinct content terms of ``question``, in the order asked."""
+    return list(dict.fromkeys(_terms(question)))
+
+
+#: An identifier as written, before :data:`_CAMEL_RE` and lowercasing.
+_IDENT_RE = re.compile(r"[A-Za-z0-9_]+")
+_LOWER_OR_DIGIT = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+_UPPER = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def _identifier_parts(token: str) -> list[tuple[int, int]]:
+    """Where :func:`_word_stems` divides ``token``, as ``(start, end)`` offsets.
+
+    Underscores and lower-to-upper case changes separate the parts
+    (``retrieve_items``, ``VectorIndex``). Returns ``[]`` for a token with
+    neither, which is then only ever matched whole.
+    """
+    parts: list[tuple[int, int]] = []
+    start = 0
+    divided = False
+    for j, char in enumerate(token):
+        if char == "_":
+            divided = True
+            if j > start:
+                parts.append((start, j))
+            start = j + 1
+        elif j and token[j - 1] in _LOWER_OR_DIGIT and char in _UPPER:
+            divided = True
+            parts.append((start, j))
+            start = j
+    if not divided:
+        return []
+    if len(token) > start:
+        parts.append((start, len(token)))
+    return parts
+
+
+def term_spans(question: str, text: str) -> list[tuple[int, int, int]]:
+    """Locate the words of ``text`` that the lexical index matches to ``question``.
+
+    The text is tokenized exactly as the index tokenizes it, so a UI can mark
+    these spans instead of re-implementing the stemmer: ``embeds`` and
+    ``embedding`` both meet ``embed``, and ``Index`` inside ``VectorIndex``
+    meets ``index``.
+
+    Args:
+        question: The user's question.
+        text: The code to mark up.
+
+    Returns:
+        ``(start, end, term)`` character spans in order of ``start``, where
+        ``term`` is the position of the matched word among the question's
+        distinct content words (the order of :meth:`LexicalIndex.explain`'s
+        ``terms``). The index counts a split identifier as a whole and as each
+        of its parts, so a span for the whole identifier is followed by spans
+        for the parts inside it that match as well.
+    """
+    wanted = {stem: i for i, stem in enumerate(_query_stems(question))}
+    spans: list[tuple[int, int, int]] = []
+    if not wanted:
+        return spans
+    for match in _IDENT_RE.finditer(text):
+        token = match.group()
+        whole = _content_stem(_CAMEL_RE.sub(r"\1_\2", token).lower())
+        if whole is not None and whole in wanted:
+            spans.append((match.start(), match.end(), wanted[whole]))
+        for a, b in _identifier_parts(token):
+            stem = _content_stem(token[a:b].lower())
+            if stem is not None and stem in wanted:
+                spans.append((match.start() + a, match.start() + b, wanted[stem]))
+    return spans
 
 
 #: Bigrams add phrase signal ("vector index") but are noisier than single
@@ -211,6 +300,41 @@ class LexicalIndex:
         """Number of indexed passages."""
         return len(self._docs)
 
+    def _weight(self, term: str) -> float:
+        """Weight of ``term`` in the score ceiling.
+
+        A term the code never uses still counts (at the rarest-term weight),
+        so an off-topic question that happens to share one common word with
+        the code cannot score as a full match.
+        """
+        unseen = math.log(1 + (len(self._docs) + 0.5) / 0.5)
+        return self.idf.get(term, unseen)
+
+    def _score(self, question: str) -> tuple[list[str], np.ndarray, np.ndarray]:
+        """Score every passage for ``question``.
+
+        Returns:
+            The question's distinct stems, the score of each passage, and a
+            ``(stems, passages)`` matrix holding the part of each score that
+            each stem contributed.
+        """
+        query = _query_stems(question)
+        scores = np.zeros(len(self._docs), dtype=np.float64)
+        parts = np.zeros((len(query), len(self._docs)), dtype=np.float64)
+        ceiling = sum(self._weight(t) for t in query) * (self._k1 + 1)
+        if ceiling and self._docs:
+            norm = self._k1 * (1 - self._b + self._b * self._lengths / self._avg_len)
+            for row, term in enumerate(query):
+                if term not in self.idf:
+                    continue
+                counts = [doc.get(term, 0) for doc in self._docs]
+                tf = np.array(counts, dtype=np.float64)
+                parts[row] = self.idf[term] * tf * (self._k1 + 1) / (tf + norm)
+                scores += parts[row]
+            scores /= ceiling
+            parts /= ceiling
+        return query, scores, parts
+
     def search(self, question: str, k: int) -> list[tuple[int, float]]:
         """Return the top-``k`` ``(position, score)`` pairs for ``question``.
 
@@ -219,24 +343,56 @@ class LexicalIndex:
         """
         if not self._docs or k <= 0:
             return []
-        query = list(dict.fromkeys(_terms(question)))
-        terms = [t for t in query if t in self.idf]
-        # A term the code never uses still counts toward the ceiling (at the
-        # rarest-term weight), so an off-topic question that happens to share
-        # one common word with the code cannot score as a full match.
-        unseen = math.log(1 + (len(self._docs) + 0.5) / 0.5)
-        ceiling = sum(self.idf.get(t, unseen) for t in query) * (self._k1 + 1)
-        scores = np.zeros(len(self._docs), dtype=np.float64)
-        if ceiling:
-            norm = self._k1 * (1 - self._b + self._b * self._lengths / self._avg_len)
-            for term in terms:
-                counts = [doc.get(term, 0) for doc in self._docs]
-                tf = np.array(counts, dtype=np.float64)
-                scores += self.idf[term] * tf * (self._k1 + 1) / (tf + norm)
-            scores /= ceiling
+        _, scores, _ = self._score(question)
         k = min(k, len(scores))
         top = np.argsort(-scores, kind="stable")[:k]
         return [(int(pos), float(scores[pos])) for pos in top]
+
+    def explain(self, question: str, limit: int) -> dict[str, Any]:
+        """Report how ``question`` scored, term by term and passage by passage.
+
+        Args:
+            question: The user's question.
+            limit: How many of the best passages to list.
+
+        Returns:
+            A JSON-ready dict. ``terms`` lists the question's content words in
+            order: the ``word`` as asked, its ``stem``, the number of
+            ``passages`` that contain it, and its ``weight``, the share of a
+            perfect score it carries (rarer words weigh more). ``ranking``
+            lists the best ``limit`` passages, best first: each ``position``
+            in the index, its ``score``, and the ``parts`` of that score in
+            ``terms`` order. ``matching`` counts the passages that share at
+            least one term with the question.
+        """
+        query, scores, parts = self._score(question)
+        asked: dict[str, str] = {}
+        for word, stem in _word_stems(question):
+            asked.setdefault(stem, word)
+        total = sum(self._weight(t) for t in query)
+        terms = [
+            {
+                "word": asked[stem],
+                "stem": stem,
+                "passages": int(np.count_nonzero(parts[row])),
+                "weight": round(self._weight(stem) / total, 4),
+            }
+            for row, stem in enumerate(query)
+        ]
+        top = np.argsort(-scores, kind="stable")[: max(0, limit)]
+        ranking = [
+            {
+                "position": int(pos),
+                "score": round(float(scores[pos]), 4),
+                "parts": [round(float(part), 4) for part in parts[:, pos]],
+            }
+            for pos in top
+        ]
+        return {
+            "terms": terms,
+            "ranking": ranking,
+            "matching": int(np.count_nonzero(scores)),
+        }
 
 
 _LABEL_RE = re.compile(r"^[A-Za-z_]+:$")
@@ -295,55 +451,148 @@ def _explanation_text(text: str) -> list[str]:
     return parts
 
 
-def _explanations(text: str) -> list[str]:
-    """Return the prose sentences a chunk contains: docstrings, then comments.
+#: A slice of a text, as ``(start, end)`` character offsets.
+_Span = tuple[int, int]
+#: Two backticks, read as one (reST inline literals).
+_DOUBLE_TICK_RE = re.compile(r"(`)`")
 
-    Google-style section headers (``Args:``) are dropped and parameter labels
-    (``k: How many...``) are stripped, so what remains reads as sentences.
+
+def _lines(text: str, base: int = 0) -> list[tuple[str, int]]:
+    """``text.splitlines()``, each line paired with its offset plus ``base``."""
+    out: list[tuple[str, int]] = []
+    offset = base
+    for line, with_end in zip(
+        text.splitlines(), text.splitlines(keepends=True), strict=True
+    ):
+        out.append((line, offset))
+        offset += len(with_end)
+    return out
+
+
+def _stripped(line: str, offset: int) -> tuple[str, int]:
+    """``line.strip()`` and the offset of its first character."""
+    return line.strip(), offset + len(line) - len(line.lstrip())
+
+
+def _collapse(
+    text: str, origin: list[int], pattern: re.Pattern[str], keep: int
+) -> tuple[str, list[int]]:
+    """``pattern.sub`` each match down to its group ``keep``, keeping offsets."""
+    out: list[str] = []
+    kept: list[int] = []
+    last = 0
+    for match in pattern.finditer(text):
+        a, b = match.span(keep)
+        out += [text[last : match.start()], text[a:b]]
+        kept += origin[last : match.start()] + origin[a:b]
+        last = match.end()
+    out.append(text[last:])
+    kept += origin[last:]
+    return "".join(out), kept
+
+
+def _explanation_spans(text: str) -> list[tuple[str, int, int]]:
+    """Return the prose sentences of ``text`` and where each one was read.
+
+    Sentences come from docstrings, then comments. Google-style section
+    headers (``Args:``) are dropped and parameter labels (``k: How many...``)
+    are stripped, so what remains reads as sentences.
+
+    Returns:
+        ``(sentence, start, end)`` for each sentence, where ``text[start:end]``
+        is the stretch of code it was read from (it may run over several
+        lines, and the sentence itself is normalized: joined lines, roles and
+        double backticks reduced, a full stop added).
     """
-    paragraphs: list[str] = []
-    for _, body in _DOCSTRING_RE.findall(text):
-        current: list[str] = []
-        for raw in body.splitlines():
-            line = raw.strip()
+    paragraphs: list[list[_Span]] = []
+    for doc in _DOCSTRING_RE.finditer(text):
+        current: list[_Span] = []
+        for raw, offset in _lines(doc.group(2), doc.start(2)):
+            line, start = _stripped(raw, offset)
             if not line or _SECTION_RE.match(line):
                 if current:
-                    paragraphs.append(" ".join(current))
+                    paragraphs.append(current)
                     current = []
                 continue
             if (_PARAM_RE.match(line) or _BULLET_RE.match(line)) and current:
-                paragraphs.append(" ".join(current))
+                paragraphs.append(current)
                 current = []
-            current.append(_PARAM_RE.sub("", _BULLET_RE.sub("", line)))
+            bullet = _BULLET_RE.match(line)
+            rest = line[bullet.end() :] if bullet else line
+            label = _PARAM_RE.match(rest)
+            skip = len(line) - len(rest) + (label.end() if label else 0)
+            current.append((start + skip, start + len(line)))
         if current:
-            paragraphs.append(" ".join(current))
-    comment: list[str] = []
-    for raw in text.splitlines():
-        line = raw.strip()
+            paragraphs.append(current)
+    comment: list[_Span] = []
+    for raw, offset in _lines(text):
+        line, start = _stripped(raw, offset)
         if line.startswith("#") and not line.startswith("#!"):
-            body = line.lstrip("#:").strip()
+            marker = len(line) - len(line.lstrip("#:"))
+            body, at = _stripped(line[marker:], start + marker)
             if body:
-                comment.append(body)
+                comment.append((at, at + len(body)))
                 continue
         if comment:
-            paragraphs.append(" ".join(comment))
+            paragraphs.append(comment)
             comment = []
     if comment:
-        paragraphs.append(" ".join(comment))
+        paragraphs.append(comment)
 
-    sentences: list[str] = []
-    for para in paragraphs:
-        para = _ROLE_RE.sub(r"\1", para.replace("``", "`"))
-        for sentence in _SENTENCE_END_RE.split(para):
-            sentence = sentence.strip()
+    found: list[tuple[str, int, int]] = []
+    for pieces in paragraphs:
+        para = " ".join(text[a:b] for a, b in pieces)
+        # origin[i] is where para[i] sits in text; a joining space maps to
+        # the end of the line before it.
+        origin: list[int] = []
+        for i, (a, b) in enumerate(pieces):
+            origin += [*range(a, b), *([b] if i < len(pieces) - 1 else [])]
+        para, origin = _collapse(para, origin, _DOUBLE_TICK_RE, 1)
+        para, origin = _collapse(para, origin, _ROLE_RE, 1)
+        last = 0
+        cuts = [m.span() for m in _SENTENCE_END_RE.finditer(para)]
+        for cut_start, cut_end in [*cuts, (len(para), len(para))]:
+            raw_sentence = para[last:cut_start]
+            first = last + len(raw_sentence) - len(raw_sentence.lstrip())
+            last = cut_end
+            sentence = raw_sentence.strip()
             if len(sentence) < 20 or len(_terms(sentence)) < 3:
                 continue
             if len(sentence) > _MAX_SENTENCE_CHARS:
-                sentence = sentence[:_MAX_SENTENCE_CHARS].rsplit(" ", 1)[0] + "…"
-            elif sentence[-1] not in ".!?…":
-                sentence += "."
-            sentences.append(sentence)
-    return sentences
+                sentence = sentence[:_MAX_SENTENCE_CHARS].rsplit(" ", 1)[0]
+                end = first + len(sentence)
+                sentence += "…"
+            else:
+                end = first + len(sentence)
+                if sentence[-1] not in ".!?…":
+                    sentence += "."
+            found.append((sentence, origin[first], origin[end - 1] + 1))
+    return found
+
+
+def _explanations(text: str) -> list[str]:
+    """Return the prose sentences a chunk contains (see :func:`_explanation_spans`)."""
+    return [sentence for sentence, _, _ in _explanation_spans(text)]
+
+
+def quote_spans(text: str, answer: str, citation: int) -> list[dict[str, Any]]:
+    """Find where the sentences an extractive answer quotes sit in the cited code.
+
+    Args:
+        text: The code the answer cites as ``[citation]``.
+        answer: An answer from :func:`synthesize_local`.
+        citation: The citation number of ``text`` in ``answer``.
+
+    Returns:
+        One ``{"text", "start", "end"}`` per quoted sentence, in the order of
+        ``text``: the sentence exactly as the answer prints it, and the
+        character range of ``text`` it was read from.
+    """
+    return [
+        {"text": sentence, "start": start, "end": end}
+        for sentence, start, end in _explanation_spans(text)
+        if f"{sentence} [{citation}]" in answer
+    ]
 
 
 def _location(chunk: Chunk) -> str:

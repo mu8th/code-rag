@@ -14,9 +14,15 @@ from coderag.models import Chunk
 from coderag.services.simulate import (
     EMBED_DIM,
     LexicalIndex,
+    _explanation_spans,
+    _explanations,
     _stem,
+    _terms,
+    _word_stems,
     local_embed,
+    quote_spans,
     synthesize_local,
+    term_spans,
 )
 
 
@@ -197,3 +203,207 @@ def test_pipeline_refuses_below_relevance_floor(tmp_path: Path) -> None:
     assert on.best_score >= 0.2
     assert "class Ranker" in on.sources[0].text
     assert on.to_dict()["sources"][0]["text"].startswith("class Ranker")
+
+
+# -- explaining a ranking --------------------------------------------------------
+
+
+def test_word_stems_keep_the_word_beside_its_stem() -> None:
+    text = "VectorIndex ranks the chunks"
+    assert _word_stems(text) == [
+        ("vector_index", "vector_index"),
+        ("vector", "vector"),
+        ("index", "index"),
+        ("ranks", "rank"),
+        ("chunks", "chunk"),
+    ]
+    assert _terms(text) == [stem for _, stem in _word_stems(text)]
+
+
+def test_term_spans_mark_the_words_the_index_matched() -> None:
+    text = "def embed(texts):\n    # Embeds each text; embedding is cached.\n    ..."
+    question = "How are texts embedded, and where is the pizza?"
+    spans = term_spans(question, text)
+    # Terms are numbered in the order asked: texts=0, embedded=1, pizza=2.
+    # The bare name `embed` stems to `emb`, so the index does not count it as
+    # "embedded" and it is not marked either.
+    assert [(text[a:b], t) for a, b, t in spans] == [
+        ("texts", 0), ("Embeds", 1), ("text", 0), ("embedding", 1)
+    ]
+    assert term_spans("what is this?", text) == []
+
+
+def test_term_spans_split_identifiers_the_way_the_index_does() -> None:
+    text = "index = VectorIndex(rank_passages(x), retrieve_items)"
+    spans = term_spans("Which index ranks passages and retrieves items?", text)
+    marked = [text[a:b] for a, b, _ in spans]
+    # Parts of CamelCase and snake_case names meet the words they contain.
+    assert marked == ["index", "Index", "rank", "passages", "items"]
+    # A question that names the identifier marks it whole, and its parts too,
+    # because the index counts the identifier as all three words.
+    whole = term_spans("retrieve_items", text)
+    assert [text[a:b] for a, b, _ in whole] == ["retrieve_items", "retrieve", "items"]
+    # Every span is read by the index as the stem it is marked with.
+    question = "Which index ranks passages and retrieves items?"
+    terms = list(dict.fromkeys(_terms(question)))
+    for a, b, t in spans:
+        assert terms[t] in _terms(text[a:b])
+
+
+def test_term_spans_count_what_the_index_counts() -> None:
+    text = textwrap.dedent(
+        '''
+        class VectorIndex:
+            """Rank passages; base64Encode the __init__ vector_index state."""
+
+            def _stem(self, retrieve_items, HTTPServer):
+                # Embeds each vector, then indexes the embedding.
+                return VectorIndex(retrieve_items)
+        '''
+    )
+    question = (
+        "How does VectorIndex retrieve_items with an index, a vector, base64 "
+        "encode, init, stem, embeds and an httpserver?"
+    )
+    terms = list(dict.fromkeys(_terms(question)))
+    counted = _terms(text)
+    spans = term_spans(question, text)
+    # Every occurrence the index counts for a word of the question is marked,
+    # and nothing else is.
+    for t, stem in enumerate(terms):
+        marked = sum(1 for _, _, term in spans if term == t)
+        assert marked == counted.count(stem), stem
+    assert all(terms[t] in _terms(text[a:b]) for a, b, t in spans)
+
+
+_DOCUMENTED = textwrap.dedent(
+    '''
+    def rank(passages, k):
+        """Rank passages by :class:`Score` and keep the
+        ``k`` best of them for the answer.
+
+        Args:
+            k: How many passages to keep, best first.
+        """
+        # Ties keep their order in the index, so a
+        # ranking never changes between two runs.
+        return passages
+    '''
+)
+
+
+_TIES = (
+    "Ties keep their order in the index, so a ranking never changes between two runs."
+)
+
+
+def test_explanation_spans_locate_each_sentence_in_the_code() -> None:
+    found = _explanation_spans(_DOCUMENTED)
+    sentences = [sentence for sentence, _, _ in found]
+    assert sentences == [
+        "Rank passages by `Score` and keep the `k` best of them for the answer.",
+        "How many passages to keep, best first.",
+        _TIES,
+    ]
+    assert sentences == _explanations(_DOCUMENTED)
+    spans = [_DOCUMENTED[a:b] for _, a, b in found]
+    # A sentence's span runs from its first to its last character in the
+    # source: across lines, without the parameter label, and with the role
+    # and double backticks the sentence itself reads through.
+    assert spans[0] == (
+        "Rank passages by :class:`Score` and keep the\n    ``k`` best of them "
+        "for the answer."
+    )
+    assert spans[1] == "How many passages to keep, best first."
+    assert spans[2] == (
+        "Ties keep their order in the index, so a\n    # ranking never changes "
+        "between two runs."
+    )
+
+
+def test_explanation_spans_end_a_shortened_sentence_where_it_was_cut() -> None:
+    text = '"""Rank ' + "every passage again " * 20 + 'until done."""'
+    [(sentence, a, b)] = _explanation_spans(text)
+    assert sentence.endswith("…") and len(sentence) <= 221
+    assert text[a:b] == sentence[:-1]
+
+
+def test_quote_spans_find_the_sentences_an_answer_cites() -> None:
+    chunks = [Chunk("pkg/rank.py", "rank", 2, 11, _DOCUMENTED)]
+    answer = synthesize_local("How are ties in the ranking kept between runs?", chunks)
+    quotes = quote_spans(_DOCUMENTED, answer, 1)
+    assert [q["text"] for q in quotes] == [_TIES]
+    assert f"{_TIES} [1]" in answer
+    assert _DOCUMENTED[quotes[0]["start"] : quotes[0]["end"]].startswith("Ties keep")
+    # Under another citation number nothing is quoted.
+    assert quote_spans(_DOCUMENTED, answer, 2) == []
+
+
+def test_explain_splits_every_score_by_term() -> None:
+    index = LexicalIndex(_chunks())
+    question = "how are passages ranked by cosine similarity"
+    detail = index.explain(question, 3)
+
+    # The ranking is the one search returns, in the same order.
+    ranked = [(row["position"], row["score"]) for row in detail["ranking"]]
+    searched = index.search(question, 3)
+    assert ranked == [(pos, round(score, 4)) for pos, score in searched]
+    # Each score is the sum of what its terms contributed.
+    for row in detail["ranking"]:
+        assert len(row["parts"]) == len(detail["terms"])
+        assert abs(sum(row["parts"]) - row["score"]) < 1e-3
+    words = [t["word"] for t in detail["terms"]]
+    assert words == ["passages", "ranked", "cosine", "similarity"]
+    assert [t["stem"] for t in detail["terms"]][:2] == ["passag", "rank"]
+    assert all(t["passages"] == 1 for t in detail["terms"])  # only Ranker has them
+    assert abs(sum(t["weight"] for t in detail["terms"]) - 1.0) < 1e-3
+    assert detail["matching"] == 1
+
+
+def test_explain_shows_why_an_off_topic_question_scores_low() -> None:
+    index = LexicalIndex(_chunks())
+    detail = index.explain("a pizza recipe that ranks", 10)
+    by_word = {t["word"]: t for t in detail["terms"]}
+    assert list(by_word) == ["pizza", "recipe", "ranks"]
+    # Words the code never uses match nothing but still weigh on the ceiling.
+    assert by_word["pizza"]["passages"] == 0 and by_word["pizza"]["weight"] > 0
+    assert by_word["ranks"]["passages"] == 1
+    assert all(row["parts"][0] == 0 for row in detail["ranking"])
+    # So the one matching word caps the best score at its own weight.
+    best = detail["ranking"][0]
+    assert 0 < best["score"] < by_word["ranks"]["weight"] < 0.5
+    assert len(detail["ranking"]) == 3  # a limit above the index size lists it all
+
+
+def test_explain_handles_a_question_with_no_content_words() -> None:
+    detail = LexicalIndex(_chunks()).explain("what is this?", 2)
+    assert detail["terms"] == [] and detail["matching"] == 0
+    assert [row["score"] for row in detail["ranking"]] == [0.0, 0.0]
+    assert LexicalIndex(_chunks()).explain("rank", 0)["ranking"] == []
+
+
+def test_pipeline_explains_its_ranking_in_simulate_mode(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "rank.py").write_text(_RANKER, encoding="utf-8")
+    (root / "pkg" / "io.py").write_text(
+        "def save(path, data):\n    path.write(data)\n", encoding="utf-8"
+    )
+    rag = CodeRAG(replace(_settings(root, tmp_path), min_score=0.2))
+    question = "How are passages ranked by cosine similarity?"
+
+    detail = rag.explain(question)
+
+    assert detail is not None
+    assert detail["floor"] == 0.2 and detail["index_size"] == 2
+    top = detail["ranking"][0]
+    assert (top["path"], top["symbol"]) == ("pkg/rank.py", "Ranker")
+    assert (top["start_line"], top["end_line"]) == (2, 9)
+    assert "position" not in top
+    # The first rows are exactly the passages the answer cites.
+    sources = rag.ask(question).sources
+    assert [(s.path, s.symbol) for s in sources] == [
+        (row["path"], row["symbol"]) for row in detail["ranking"][: len(sources)]
+    ]
+    assert top["score"] == round(sources[0].score, 4)
+    assert len(rag.explain(question, limit=1)["ranking"]) == 1

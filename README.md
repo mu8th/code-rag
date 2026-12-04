@@ -49,7 +49,15 @@ honest about what produced them. Set `RAG_SIMULATE=0` to use real local models.
 
 Each response also carries `confident` (false when the relevance floor refused
 the question), `best_score`, and for every source the full passage `text`
-(capped at 80 lines) so a UI can expand a citation into the code it quotes.
+(the whole chunk, at most 220 lines) so a UI can expand a citation into the
+code it quotes.
+
+Send `"explain": true` with a question and the offline index also shows its
+work: `relevance` holds the question's content words with their weight in the
+score and how many passages contain each, and the best 120 passages with their
+scores split by word; every source gains `marks` (where the question's words
+occur in its `text`) and `quotes` (where each sentence the answer quotes from
+it was read).
 
 ## Why local?
 

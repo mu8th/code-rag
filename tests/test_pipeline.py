@@ -130,6 +130,36 @@ def test_index_is_built_once(tmp_path: Path) -> None:
     assert rag.index_size > 0
 
 
+def test_source_text_is_the_whole_chunk(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    body = "\n".join(f"    step_{n} = {n}" for n in range(150))
+    (root / "long.py").write_text(
+        f"def retrieve_everything():\n{body}\n    return step_149\n", encoding="utf-8"
+    )
+    rag = CodeRAG(
+        _settings(root, tmp_path),
+        embedder=DeterministicEmbedder(),
+        synthesizer=_fake_synthesizer,
+    )
+    source = rag.ask("How does retrieving work?").sources[0]
+    # A sentence quoted from deep inside a long chunk must be in the text a
+    # caller receives, so the citation can be expanded to show it.
+    assert source.end_line - source.start_line + 1 == 152
+    assert source.text.splitlines()[-1] == "    return step_149"
+
+
+def test_explain_needs_the_lexical_index(tmp_path: Path) -> None:
+    root = _make_repo(tmp_path)
+    rag = CodeRAG(
+        _settings(root, tmp_path),
+        embedder=DeterministicEmbedder(),
+        synthesizer=_fake_synthesizer,
+    )
+    # Cosine scores over embeddings cannot be split by word.
+    assert rag.explain("How do I retrieve matching items?") is None
+
+
 def test_ask_empty_codebase(tmp_path: Path) -> None:
     root = tmp_path / "empty"
     root.mkdir()
