@@ -12,6 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -32,9 +33,11 @@ Synthesizer = Callable[[str, Sequence[Chunk]], str]
 _SNIPPET_LINES = 3
 #: Maximum characters kept in a citation snippet.
 _SNIPPET_CHARS = 240
-#: Bounds on the full passage text returned with each source.
-_TEXT_LINES = 80
-_TEXT_CHARS = 6000
+#: Bounds on the full passage text returned with each source. A chunk holds at
+#: most 220 lines (see ``ingestion``), so the text is the whole chunk and any
+#: sentence an answer quotes from it can be found in what the caller receives.
+_TEXT_LINES = 220
+_TEXT_CHARS = 16000
 
 
 
@@ -214,6 +217,41 @@ class CodeRAG:
             confident=confident,
             best_score=best,
         )
+
+    def explain(self, question: str, limit: int = 120) -> dict[str, Any] | None:
+        """Show how the offline index scored ``question`` against the codebase.
+
+        Args:
+            question: The user's question.
+            limit: How many of the best passages to list.
+
+        Returns:
+            ``None`` unless the index is the BM25
+            :class:`~coderag.services.simulate.LexicalIndex` (embeddings cannot
+            say which word matched). Otherwise a JSON-ready dict: the relevance
+            ``floor`` in force, the ``index_size``, how many passages are
+            ``matching``, the question's ``terms`` with their weights, and a
+            ``ranking`` of the best ``limit`` passages (location, ``score`` and
+            the ``parts`` of the score per term). The first ``k`` rows are the
+            passages :meth:`retrieve` returns.
+        """
+        index = self._ensure_index()
+        if not isinstance(index, simulate_mod.LexicalIndex):
+            return None
+        detail = index.explain(question, limit)
+        for row in detail["ranking"]:
+            chunk = self._chunks[row.pop("position")]
+            row.update(
+                path=chunk.path,
+                symbol=chunk.symbol,
+                start_line=chunk.start_line,
+                end_line=chunk.end_line,
+            )
+        return {
+            "floor": self.settings.min_score,
+            "index_size": index.size,
+            **detail,
+        }
 
     # -- helpers ---------------------------------------------------------
 
